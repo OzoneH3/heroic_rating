@@ -22,6 +22,8 @@ ALIAS_GAMES = "alias_games.csv"
 API_KEY = os.getenv("API_KEY")
 API_PAGE_SIZE = 10
 API_URL = f"https://api.rawg.io/api/games?ordering=ratings_count&page_size={API_PAGE_SIZE}&key={API_KEY}&search="
+STEAM_API_URL = "https://store.steampowered.com/api/storesearch/?l=english&cc=US&term="
+STEAM_RATINGS_URL = "https://store.steampowered.com/appreviews/%appid%?json=1"
 
 # Params
 parser = argparse.ArgumentParser()
@@ -194,6 +196,18 @@ def similarity(a, b):
     return round(score, 2)
 
 
+def cat_by_rating_steam(rating):
+    rating = max(1.0, min(9.8, rating))
+
+    upper = math.floor(rating * 5) / 5
+    lower = upper - 0.2
+
+    if lower < 1.0:
+        lower = 0.0
+
+    return f"{upper:.1f}-{lower:.1f}"
+
+
 def cat_by_rating(rating):
     if rating < 3.0:
         if rating == 0.0:
@@ -209,6 +223,20 @@ def cat_by_rating(rating):
         lower = 4.9
 
     return f"{upper:.1f}-{lower:.1f}"
+
+
+def compute_steam_score(review_score, total_positive, total_negative):
+    total = total_positive + total_negative
+
+    if total == 0:
+        return 0
+
+    avg = review_score / 10
+    confidence = math.log10(total + 1)
+
+    adjusted = avg - (avg - 0.5) * math.exp(-0.15 * confidence)
+
+    return round(adjusted * 10, 2)
 
 
 def compute_score(rating, ratings_count):
@@ -259,6 +287,51 @@ def add_alias(game):
         writer.writerow(["heroic", "alias"])
 
     writer.writerow([game, ""])
+
+
+def query_steam(game):
+    encoded = urllib.parse.quote(game)
+    # encoded = urllib.parse.quote(normalize(game))
+    r = requests.get(f"{STEAM_API_URL}{encoded}", timeout=30)
+    if r.status_code != 200:
+        print(f"[\033[31mapi error: {r.status_code}\033[0m]")
+        return None
+
+    data = r.json()
+    results = data.get("items", [])
+
+    if not results:
+        # print(json.dumps(data, indent=4, sort_keys=True))
+        # print(normalize(game))
+        # input("pause!")
+        print("[\033[31mno results\033[0m]")
+        return None
+
+    target = normalize(game)
+
+    best = None
+    best_score = 0
+
+    for g in results:
+        name = g.get("name", "")
+        norm = normalize(name)
+
+        if norm == target:
+            print("[\033[32mok\033[0m]")
+            return g
+
+        score = similarity(target, norm)
+
+        if score > best_score:
+            best = g
+            best_score = score
+
+    if best_score <= args.min_score:
+        print("[\033[31mlow score\033[0m]")
+        return None
+
+    print("[\033[32mok\033[0m]")
+    return best
 
 
 def query_rawg(game):
@@ -339,18 +412,46 @@ def check_missing(games):
 
         print(f"Querying: {to_query}", end=" ")
 
-        result = query_rawg(to_query)
+        result = query_steam(to_query)
 
-        if result and result["name"]:
+        if result and result.get("name"):
+            r = requests.get(
+                STEAM_RATINGS_URL.replace("%appid%", str(result.get("id"))), timeout=30
+            )
+            if r.status_code != 200:
+                print(f"[\033[31ratings api error: {r.status_code}\033[0m]")
+                continue
+
+            data = r.json()
+            rating = data.get("query_summary", {})
+            # print(json.dumps(result, indent=4, sort_keys=True))
+
+            if not result:
+                print("[\033[31mno results\033[0m]")
+                continue
+
             writer.writerow(
                 [
                     game,
                     result["name"],
-                    result["rating"],
-                    result["ratings_count"],
-                    compute_score(result["rating"], result["ratings_count"]),
+                    rating["review_score"],
+                    rating["total_reviews"],
+                    compute_steam_score(
+                        rating["review_score"],
+                        rating["total_positive"],
+                        rating["total_negative"],
+                    ),
                 ]
             )
+            # writer.writerow(
+            #    [
+            #        game,
+            #        result["name"],
+            #        result["rating"],
+            #        result["ratings_count"],
+            #        compute_score(result["rating"], result["ratings_count"]),
+            #    ]
+            # )
 
         else:
             unknown.append(game)
@@ -396,9 +497,9 @@ def build_categories(games, unknown):
 
             rating = 0
             if max_score != min_score:
-                rating = 5 * (score - min_score) / (max_score - min_score)
+                rating = 10 * (score - min_score) / (max_score - min_score)
 
-            cat = cat_by_rating(rating)
+            cat = cat_by_rating_steam(rating)
 
             if name in games:
                 total += 1
