@@ -1,12 +1,12 @@
 #### Heroic Games Launcher Rating Organizer
 
-A small tool to extract your game libraries from **Heroic Games Launcher** (Epic, GOG, Amazon), fetch ratings from RAWG, and automatically organize your games into categories.
+A small tool to extract your game libraries from **Heroic Games Launcher** (Epic, GOG, Amazon), fetch ratings from RAWG or Steam, and automatically organize your games into categories.
 
 ## Motivation
 
 I really like **Heroic Games Launcher** to have all the shops in one place but trying to find a game in a 1000+ Library (mostly all free games from Amazon/Epic and GOG) is a real pita.
 
-This scripts checks RAWG for games ratings and creates categories to sort by in **Heoic Games Launcher**.
+The script uses game ratings to create sortable categories in **Heroic Games Launcher**.
 
 ![Preview](images/preview.png)
 
@@ -29,7 +29,7 @@ pip install requests dotenv
 
 ## API Setup
 
-Get a free API key from: https://rawg.io/apidocs
+For RAWG ratings, get a free API key from https://rawg.io/apidocs. Steam mode requires no API key.
 
 Place in .env:
 ```bash
@@ -43,7 +43,10 @@ API_KEY=your_key_here
 ```bash
 chmod +x build_heroic_category.py
 ./build_heroic_category.py
+./build_heroic_category.py --steam
 ```
+
+The script uses RAWG when `API_KEY` is set. Pass `--steam` to use Steam even with a key configured. With no key, Steam is selected automatically.
 
 Example output:
 ```
@@ -63,8 +66,7 @@ Heroic categories updated
 ```
 
 
-At first launch this will gather all games and checks them against the RAWG API.
-Everything with a **min_score >= 0.4** will be placed in **rated_games.csv**.
+The script looks up missing ratings with the selected provider and appends matches to **rated_games.csv**. Both providers use the same columns. The `rawg` column holds the matched title in either mode, and existing rows are reused when switching providers. Each provider keeps its own scoring formula, so a shared file can contain scores from both formulas.
 
 ```
 heroic,rawg,rating,ratings_count,score
@@ -75,7 +77,7 @@ Quake II (Original),Quake II,4.17,410,12.259175785079602
 
 
 Games with **min_score < 0.4** will be placed in **alias_games.csv**.
-As the name implies games in **alias_games.csv** can have an alias to override the search name for RAWG API.
+Use an alias in **alias_games.csv** to override a game's search name for either provider.
 
 If you want to hide a game write ignor in the alilas field:
 
@@ -118,7 +120,7 @@ Showing all rated games with a score < 1.0
 
 ## Categories
 
-Games are grouped into rating buckets:
+RAWG mode groups games on a 0–5 scale. Steam mode groups them on a 0–10 scale. Example RAWG buckets:
 
 * 5.0 – 4.5
 * 4.4 – 4.0

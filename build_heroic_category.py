@@ -19,7 +19,7 @@ RATED_GAMES = "rated_games.csv"
 ALIAS_GAMES = "alias_games.csv"
 
 # RAWG API settings
-API_KEY = os.getenv("API_KEY")
+API_KEY = os.getenv("API_KEY", "").strip()
 API_PAGE_SIZE = 10
 API_URL = f"https://api.rawg.io/api/games?ordering=ratings_count&page_size={API_PAGE_SIZE}&key={API_KEY}&search="
 STEAM_API_URL = "https://store.steampowered.com/api/storesearch/?l=english&cc=US&term="
@@ -29,8 +29,14 @@ STEAM_RATINGS_URL = "https://store.steampowered.com/appreviews/%appid%?json=1"
 parser = argparse.ArgumentParser()
 parser.add_argument("--min_score", type=float, default=0.4)
 parser.add_argument("--check_scores", type=float)
+parser.add_argument(
+    "--steam",
+    action="store_true",
+    help="Use Steam for missing ratings (also the default without a RAWG API key)",
+)
 
 args = parser.parse_args()
+USE_STEAM = args.steam or not API_KEY
 
 # Config paths
 BASE = Path.home() / ".config/heroic"
@@ -54,6 +60,8 @@ def main():
     if args.check_scores:
         check_scores(args.check_scores)
         return
+
+    print(f"Using {'Steam' if USE_STEAM else 'RAWG'} for ratings.")
 
     games, count = get_games(
         games, GOG_PATH, GOG_PATTERN, "games", "gog", "title", "app_name"
@@ -83,8 +91,8 @@ def main():
     skipped = check_missing(games)
 
     categories = build_categories(games, skipped)
-
-    update_categories(categories)
+    if categories is not None:
+        update_categories(categories)
 
 
 def get_games(games, path, pattern, root_key, postfix, name_field, app_field):
@@ -289,16 +297,37 @@ def add_alias(game):
     writer.writerow([game, ""])
 
 
+class SteamLookupError(Exception):
+    pass
+
+
+def fetch_steam_json(url, lookup):
+    try:
+        r = requests.get(url, timeout=30)
+    except requests.RequestException as exc:
+        raise SteamLookupError(f"{lookup} request failed ({type(exc).__name__})") from exc
+
+    if r.status_code != 200:
+        raise SteamLookupError(f"{lookup} returned HTTP {r.status_code}")
+
+    try:
+        data = r.json()
+    except requests.exceptions.JSONDecodeError as exc:
+        raise SteamLookupError(f"{lookup} returned invalid JSON (HTTP 200)") from exc
+    if not isinstance(data, dict):
+        raise SteamLookupError(f"{lookup} returned an unexpected JSON response")
+    return data
+
+
 def query_steam(game):
     encoded = urllib.parse.quote(game)
-    # encoded = urllib.parse.quote(normalize(game))
-    r = requests.get(f"{STEAM_API_URL}{encoded}", timeout=30)
-    if r.status_code != 200:
-        print(f"[\033[31mapi error: {r.status_code}\033[0m]")
-        return None
-
-    data = r.json()
+    data = fetch_steam_json(f"{STEAM_API_URL}{encoded}", "Steam search")
     results = data.get("items", [])
+    if not isinstance(results, list) or any(
+        not isinstance(item, dict) or not isinstance(item.get("name"), str)
+        for item in results
+    ):
+        raise SteamLookupError("Steam search returned invalid results")
 
     if not results:
         # print(json.dumps(data, indent=4, sort_keys=True))
@@ -332,6 +361,22 @@ def query_steam(game):
 
     print("[\033[32mok\033[0m]")
     return best
+
+
+def query_steam_rating(app_id):
+    if not app_id:
+        raise SteamLookupError("Steam search result is missing an app ID")
+
+    data = fetch_steam_json(
+        STEAM_RATINGS_URL.replace("%appid%", str(app_id)), "Steam reviews"
+    )
+    rating = data.get("query_summary")
+    fields = ("review_score", "total_reviews", "total_positive", "total_negative")
+    if not isinstance(rating, dict) or any(
+        type(rating.get(field)) is not int or rating[field] < 0 for field in fields
+    ):
+        raise SteamLookupError("Steam reviews returned an invalid review summary")
+    return rating
 
 
 def query_rawg(game):
@@ -377,6 +422,7 @@ def query_rawg(game):
 
 def check_missing(games):
     games = dict(sorted(games.items()))
+    query = query_steam if USE_STEAM else query_rawg
 
     existing = load_existing()
     aliases = load_aliases()
@@ -412,52 +458,31 @@ def check_missing(games):
 
         print(f"Querying: {to_query}", end=" ")
 
-        result = query_steam(to_query)
-
-        if result and result.get("name"):
-            r = requests.get(
-                STEAM_RATINGS_URL.replace("%appid%", str(result.get("id"))), timeout=30
-            )
-            if r.status_code != 200:
-                print(f"[\033[31ratings api error: {r.status_code}\033[0m]")
+        try:
+            result = query(to_query)
+            if result and result.get("name"):
+                if USE_STEAM:
+                    summary = query_steam_rating(result.get("id"))
+                    rating = summary["review_score"]
+                    ratings_count = summary["total_reviews"]
+                    score = compute_steam_score(
+                        rating, summary["total_positive"], summary["total_negative"]
+                    )
+                else:
+                    rating = result["rating"]
+                    ratings_count = result["ratings_count"]
+                    score = compute_score(rating, ratings_count)
+                writer.writerow([game, result["name"], rating, ratings_count, score])
                 continue
+        except SteamLookupError as exc:
+            skipped += 1
+            print(f"[\033[31m{exc}\033[0m] Skipping {game} for this run.")
+            continue
 
-            data = r.json()
-            rating = data.get("query_summary", {})
-            # print(json.dumps(result, indent=4, sort_keys=True))
+        unknown.append(game)
 
-            if not result:
-                print("[\033[31mno results\033[0m]")
-                continue
-
-            writer.writerow(
-                [
-                    game,
-                    result["name"],
-                    rating["review_score"],
-                    rating["total_reviews"],
-                    compute_steam_score(
-                        rating["review_score"],
-                        rating["total_positive"],
-                        rating["total_negative"],
-                    ),
-                ]
-            )
-            # writer.writerow(
-            #    [
-            #        game,
-            #        result["name"],
-            #        result["rating"],
-            #        result["ratings_count"],
-            #        compute_score(result["rating"], result["ratings_count"]),
-            #    ]
-            # )
-
-        else:
-            unknown.append(game)
-
-            if not is_alias and game not in aliases:
-                add_alias(game)
+        if not is_alias and game not in aliases:
+            add_alias(game)
 
     out.close()
 
@@ -482,9 +507,14 @@ def get_scores():
 def build_categories(games, unknown):
     categories = {}
     scores = get_scores()
+    if not scores:
+        print("\nNo ratings available. Skipped updating Heroic categories.")
+        return None
 
     min_score = min(scores)
     max_score = max(scores)
+    max_rating = 10 if USE_STEAM else 5
+    category_for_rating = cat_by_rating_steam if USE_STEAM else cat_by_rating
 
     total = 0
     with open(RATED_GAMES, newline="", encoding="utf-8") as f:
@@ -497,9 +527,9 @@ def build_categories(games, unknown):
 
             rating = 0
             if max_score != min_score:
-                rating = 10 * (score - min_score) / (max_score - min_score)
+                rating = max_rating * (score - min_score) / (max_score - min_score)
 
-            cat = cat_by_rating_steam(rating)
+            cat = category_for_rating(rating)
 
             if name in games:
                 total += 1
